@@ -1,34 +1,3 @@
-
-;; title: Reputation-Based
-;; version:
-;; summary:
-;; description:
-
-;; traits
-;;
-
-;; token definitions
-;;
-
-;; constants
-;;
-
-;; data vars
-;;
-
-;; data maps
-;;
-
-;; public functions
-;;
-
-;; read only functions
-;;
-
-;; private functions
-;;
-
-
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant ERR_UNAUTHORIZED (err u100))
 (define-constant ERR_INSUFFICIENT_FUNDS (err u101))
@@ -40,6 +9,12 @@
 
 (define-data-var next-loan-id uint u1)
 (define-data-var total-pool-balance uint u0)
+
+(define-constant ERR_ALREADY_REFERRED (err u107))
+(define-constant ERR_SELF_REFERRAL (err u108))
+(define-constant ERR_REFERRER_NOT_FOUND (err u109))
+(define-constant REFERRAL_BONUS_REFERRER u10)
+(define-constant REFERRAL_BONUS_REFEREE u5)
 
 (define-map user-reputation principal {
     score: uint,
@@ -255,3 +230,102 @@
     )
 )
 
+
+;; Referral System Data Maps
+(define-map user-referrer principal principal)
+(define-map referrer-stats principal {
+    total-referrals: uint,
+    successful-referrals: uint,
+    total-bonus-earned: uint
+})
+
+;; Register a new user with referral code
+(define-public (register-with-referral (referrer principal))
+    (begin
+        (asserts! (not (is-eq tx-sender referrer)) ERR_SELF_REFERRAL)
+        (asserts! (is-none (map-get? user-referrer tx-sender)) ERR_ALREADY_REFERRED)
+        (asserts! (is-some (map-get? user-reputation referrer)) ERR_REFERRER_NOT_FOUND)
+        
+        (map-set user-referrer tx-sender referrer)
+        (update-referrer-stats referrer u1 u0 u0)
+        (increase-reputation-score tx-sender)
+        (ok true)
+    )
+)
+
+;; Modified repay-loan function to include referral bonuses
+(define-public (repay-loan-with-referral (loan-id uint))
+    (let ((loan (unwrap! (map-get? loans loan-id) ERR_LOAN_NOT_FOUND)))
+        (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+        
+        (let (
+            (principal-amount (get amount loan))
+            (interest-amount (/ (* principal-amount (get interest-rate loan)) u10000))
+            (total-repayment (+ principal-amount interest-amount))
+            (referrer (map-get? user-referrer tx-sender))
+        )
+            (try! (stx-transfer? total-repayment tx-sender (as-contract tx-sender)))
+            (var-set total-pool-balance (+ (var-get total-pool-balance) total-repayment))
+            (map-set loans loan-id (merge loan { repaid: true }))
+            
+            (update-user-reputation tx-sender u0 total-repayment u0 u0)
+            (increase-reputation-score tx-sender)
+            
+            (match referrer
+                ref-principal (begin
+                    (update-referrer-stats ref-principal u0 u1 REFERRAL_BONUS_REFERRER)
+                    (boost-reputation-score ref-principal REFERRAL_BONUS_REFERRER)
+                    (boost-reputation-score tx-sender REFERRAL_BONUS_REFEREE)
+                )
+                true
+            )
+            (ok true)
+        )
+    )
+)
+
+;; Private function to update referrer statistics
+(define-private (update-referrer-stats (referrer principal) (new-referrals uint) (successful-referrals uint) (bonus-earned uint))
+    (let ((current-stats (default-to 
+        { total-referrals: u0, successful-referrals: u0, total-bonus-earned: u0 }
+        (map-get? referrer-stats referrer))))
+        (map-set referrer-stats referrer {
+            total-referrals: (+ (get total-referrals current-stats) new-referrals),
+            successful-referrals: (+ (get successful-referrals current-stats) successful-referrals),
+            total-bonus-earned: (+ (get total-bonus-earned current-stats) bonus-earned)
+        })
+    )
+)
+
+;; Private function to boost reputation score by specific amount
+(define-private (boost-reputation-score (user principal) (bonus uint))
+    (let ((current-rep (get-user-reputation user)))
+        (map-set user-reputation user 
+            (merge current-rep { 
+                score: (if (>= (+ (get score current-rep) bonus) u100) 
+                    u100 
+                    (+ (get score current-rep) bonus)
+                )
+            })
+        )
+    )
+)
+
+;; Read-only function to get referrer of a user
+(define-read-only (get-user-referrer (user principal))
+    (map-get? user-referrer user)
+)
+
+;; Read-only function to get referrer statistics
+(define-read-only (get-referrer-stats (referrer principal))
+    (default-to 
+        { total-referrals: u0, successful-referrals: u0, total-bonus-earned: u0 }
+        (map-get? referrer-stats referrer)
+    )
+)
+
+;; Read-only function to check if user was referred
+(define-read-only (is-referred-user (user principal))
+    (is-some (map-get? user-referrer user))
+)
