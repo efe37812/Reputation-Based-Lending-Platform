@@ -16,6 +16,14 @@
 (define-constant REFERRAL_BONUS_REFERRER u10)
 (define-constant REFERRAL_BONUS_REFEREE u5)
 
+(define-constant ERR_POLICY_NOT_FOUND (err u202))
+(define-constant ERR_POLICY_EXPIRED (err u203))
+(define-constant ERR_CLAIM_ALREADY_PROCESSED (err u205))
+
+(define-data-var next-policy-id uint u1)
+(define-data-var total-premiums uint u0)
+(define-data-var total-claims-paid uint u0)
+
 (define-map user-reputation principal {
     score: uint,
     total-borrowed: uint,
@@ -328,4 +336,107 @@
 ;; Read-only function to check if user was referred
 (define-read-only (is-referred-user (user principal))
     (is-some (map-get? user-referrer user))
+)
+
+
+(define-map insurance-policies uint {
+    borrower: principal,
+    insurer: principal,
+    loan-id: uint,
+    premium-paid: uint,
+    coverage-amount: uint,
+    expiry-block: uint,
+    active: bool,
+    claimed: bool
+})
+
+(define-map insurer-pool principal uint)
+(define-map insurer-stats principal {
+    policies-written: uint,
+    total-premiums-earned: uint,
+    claims-paid: uint
+})
+
+(define-public (become-insurer (stake-amount uint))
+    (begin
+        (asserts! (> stake-amount u0) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? stake-amount tx-sender (as-contract tx-sender)))
+        (map-set insurer-pool tx-sender 
+            (+ (default-to u0 (map-get? insurer-pool tx-sender)) stake-amount))
+        (ok true)
+    )
+)
+
+(define-public (purchase-insurance (loan-id uint) (coverage-blocks uint))
+    (let (
+        (policy-id (var-get next-policy-id))
+        (premium (calculate-premium coverage-blocks))
+        (available-insurers (get-available-insurers))
+        (selected-insurer (unwrap! available-insurers ERR_INSUFFICIENT_FUNDS))
+    )
+        (asserts! (> coverage-blocks u0) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+        
+        (map-set insurance-policies policy-id {
+            borrower: tx-sender,
+            insurer: selected-insurer,
+            loan-id: loan-id,
+            premium-paid: premium,
+            coverage-amount: u20,
+            expiry-block: (+ stacks-block-height coverage-blocks),
+            active: true,
+            claimed: false
+        })
+        
+        (var-set next-policy-id (+ policy-id u1))
+        (var-set total-premiums (+ (var-get total-premiums) premium))
+        (update-insurer-stats selected-insurer premium u0)
+        (ok policy-id)
+    )
+)
+
+(define-public (file-claim (policy-id uint))
+    (let ((policy (unwrap! (map-get? insurance-policies policy-id) ERR_POLICY_NOT_FOUND)))
+        (asserts! (is-eq (get borrower policy) tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (get active policy) ERR_POLICY_EXPIRED)
+        (asserts! (not (get claimed policy)) ERR_CLAIM_ALREADY_PROCESSED)
+        (asserts! (< stacks-block-height (get expiry-block policy)) ERR_POLICY_EXPIRED)
+        
+        (map-set insurance-policies policy-id (merge policy { claimed: true, active: false }))
+        (var-set total-claims-paid (+ (var-get total-claims-paid) (get coverage-amount policy)))
+        (update-insurer-stats (get insurer policy) u0 (get coverage-amount policy))
+        (ok (get coverage-amount policy))
+    )
+)
+
+(define-private (calculate-premium (coverage-blocks uint))
+    (/ (* coverage-blocks u50) u1000)
+)
+
+(define-private (get-available-insurers)
+    (ok 'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM)
+)
+
+(define-private (update-insurer-stats (insurer principal) (premium-earned uint) (claim-paid uint))
+    (let ((current-stats (default-to 
+        { policies-written: u0, total-premiums-earned: u0, claims-paid: u0 }
+        (map-get? insurer-stats insurer))))
+        (map-set insurer-stats insurer {
+            policies-written: (+ (get policies-written current-stats) u1),
+            total-premiums-earned: (+ (get total-premiums-earned current-stats) premium-earned),
+            claims-paid: (+ (get claims-paid current-stats) claim-paid)
+        })
+    )
+)
+
+(define-read-only (get-policy-details (policy-id uint))
+    (map-get? insurance-policies policy-id)
+)
+
+(define-read-only (get-insurer-balance (insurer principal))
+    (default-to u0 (map-get? insurer-pool insurer))
+)
+
+(define-read-only (get-total-premiums)
+    (var-get total-premiums)
 )
