@@ -20,6 +20,13 @@
 (define-constant ERR_POLICY_EXPIRED (err u203))
 (define-constant ERR_CLAIM_ALREADY_PROCESSED (err u205))
 
+(define-constant MAX_EXTENSIONS_PER_LOAN u3)
+(define-constant BASE_EXTENSION_FEE_RATE u200)
+(define-constant ERR_MAX_EXTENSIONS_REACHED (err u150))
+(define-constant ERR_LOAN_NOT_EXTENDABLE (err u151))
+
+(define-data-var extension-fee-multiplier uint u100)
+
 (define-data-var next-policy-id uint u1)
 (define-data-var total-premiums uint u0)
 (define-data-var total-claims-paid uint u0)
@@ -439,4 +446,112 @@
 
 (define-read-only (get-total-premiums)
     (var-get total-premiums)
+)
+
+
+(define-map loan-extensions uint {
+    extensions-count: uint,
+    total-extension-fees: uint,
+    last-extension-block: uint
+})
+
+(define-map daily-extension-revenue uint uint)
+
+(define-public (extend-loan (loan-id uint) (extension-blocks uint))
+    (let (
+        (loan (unwrap! (map-get? loans loan-id) ERR_LOAN_NOT_FOUND))
+        (borrower-rep (get-user-reputation (get borrower loan)))
+        (extension-data (default-to 
+            { extensions-count: u0, total-extension-fees: u0, last-extension-block: u0 }
+            (map-get? loan-extensions loan-id)))
+    )
+        (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+        (asserts! (< (get extensions-count extension-data) MAX_EXTENSIONS_PER_LOAN) ERR_MAX_EXTENSIONS_REACHED)
+        (asserts! (> extension-blocks u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= extension-blocks u2000) ERR_INVALID_AMOUNT)
+        
+        (let (
+            (extension-fee (calculate-extension-fee (get amount loan) (get score borrower-rep) extension-blocks))
+            (new-due-block (+ (get due-block loan) extension-blocks))
+        )
+            (try! (stx-transfer? extension-fee tx-sender (as-contract tx-sender)))
+            
+            (map-set loans loan-id (merge loan { due-block: new-due-block }))
+            (map-set loan-extensions loan-id {
+                extensions-count: (+ (get extensions-count extension-data) u1),
+                total-extension-fees: (+ (get total-extension-fees extension-data) extension-fee),
+                last-extension-block: stacks-block-height
+            })
+            
+            (update-daily-revenue extension-fee)
+            (ok { new-due-block: new-due-block, fee-paid: extension-fee })
+        )
+    )
+)
+
+(define-public (set-extension-fee-multiplier (new-multiplier uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (<= new-multiplier u300) ERR_INVALID_AMOUNT)
+        (asserts! (>= new-multiplier u50) ERR_INVALID_AMOUNT)
+        (var-set extension-fee-multiplier new-multiplier)
+        (ok true)
+    )
+)
+
+(define-private (calculate-extension-fee (loan-amount uint) (reputation-score uint) (blocks uint))
+    (let (
+        (base-fee (/ (* loan-amount BASE_EXTENSION_FEE_RATE blocks) u1000000))
+        (reputation-discount (if (>= reputation-score u80) u80 (if (>= reputation-score u60) u90 u100)))
+        (multiplier (var-get extension-fee-multiplier))
+    )
+        (/ (* base-fee reputation-discount multiplier) u10000)
+    )
+)
+
+(define-private (update-daily-revenue (fee-amount uint))
+    (let ((today (/ stacks-block-height u144)))
+        (map-set daily-extension-revenue today
+            (+ (default-to u0 (map-get? daily-extension-revenue today)) fee-amount))
+    )
+)
+
+(define-read-only (get-loan-extension-info (loan-id uint))
+    (map-get? loan-extensions loan-id)
+)
+
+(define-read-only (calculate-extension-cost (loan-id uint) (extension-blocks uint))
+    (match (map-get? loans loan-id)
+        loan (let (
+            (borrower-rep (get-user-reputation (get borrower loan)))
+        )
+            (some (calculate-extension-fee (get amount loan) (get score borrower-rep) extension-blocks))
+        )
+        none
+    )
+)
+
+(define-read-only (can-extend-loan (loan-id uint))
+    (match (map-get? loans loan-id)
+        loan (let (
+            (extension-data (default-to 
+                { extensions-count: u0, total-extension-fees: u0, last-extension-block: u0 }
+                (map-get? loan-extensions loan-id)))
+        )
+            (some (and 
+                (not (get repaid loan))
+                (< (get extensions-count extension-data) MAX_EXTENSIONS_PER_LOAN)
+            ))
+        )
+        none
+    )
+)
+
+(define-read-only (get-daily-extension-revenue (day uint))
+    (default-to u0 (map-get? daily-extension-revenue day))
+)
+
+(define-read-only (get-extension-fee-multiplier)
+    (var-get extension-fee-multiplier)
 )
