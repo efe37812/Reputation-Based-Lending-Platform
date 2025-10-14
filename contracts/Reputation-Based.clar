@@ -25,6 +25,13 @@
 (define-constant ERR_MAX_EXTENSIONS_REACHED (err u150))
 (define-constant ERR_LOAN_NOT_EXTENDABLE (err u151))
 
+(define-constant ERR_INVALID_COLLATERAL (err u110))
+(define-constant ERR_INSUFFICIENT_COLLATERAL (err u111))
+(define-constant ERR_COLLATERAL_LOAN_NOT_FOUND (err u112))
+(define-constant COLLATERAL_RATIO u125)
+(define-constant LIQUIDATION_THRESHOLD u110)
+(define-constant LIQUIDATION_PENALTY u5)
+
 (define-data-var extension-fee-multiplier uint u100)
 
 (define-data-var next-policy-id uint u1)
@@ -554,4 +561,109 @@
 
 (define-read-only (get-extension-fee-multiplier)
     (var-get extension-fee-multiplier)
+)
+
+
+(define-data-var next-collateral-loan-id uint u1)
+
+(define-map collateral-loans uint {
+    borrower: principal,
+    collateral-amount: uint,
+    loan-amount: uint,
+    interest-rate: uint,
+    due-block: uint,
+    repaid: bool,
+    liquidated: bool,
+    created-block: uint
+})
+
+(define-public (request-collateral-loan (collateral-amount uint) (loan-amount uint) (duration-blocks uint))
+    (let (
+        (loan-id (var-get next-collateral-loan-id))
+        (required-collateral (/ (* loan-amount COLLATERAL_RATIO) u100))
+        (due-block (+ stacks-block-height duration-blocks))
+        (interest-rate u800)
+    )
+        (asserts! (> collateral-amount u0) ERR_INVALID_COLLATERAL)
+        (asserts! (> loan-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= collateral-amount required-collateral) ERR_INSUFFICIENT_COLLATERAL)
+        (asserts! (>= (var-get total-pool-balance) loan-amount) ERR_INSUFFICIENT_FUNDS)
+        
+        (try! (stx-transfer? collateral-amount tx-sender (as-contract tx-sender)))
+        (try! (as-contract (stx-transfer? loan-amount tx-sender tx-sender)))
+        
+        (map-set collateral-loans loan-id {
+            borrower: tx-sender,
+            collateral-amount: collateral-amount,
+            loan-amount: loan-amount,
+            interest-rate: interest-rate,
+            due-block: due-block,
+            repaid: false,
+            liquidated: false,
+            created-block: stacks-block-height
+        })
+        
+        (var-set total-pool-balance (- (var-get total-pool-balance) loan-amount))
+        (var-set next-collateral-loan-id (+ loan-id u1))
+        (ok loan-id)
+    )
+)
+
+(define-public (repay-collateral-loan (loan-id uint))
+    (let ((loan (unwrap! (map-get? collateral-loans loan-id) ERR_COLLATERAL_LOAN_NOT_FOUND)))
+        (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+        (asserts! (not (get liquidated loan)) ERR_LOAN_ALREADY_REPAID)
+        
+        (let (
+            (interest-amount (/ (* (get loan-amount loan) (get interest-rate loan)) u10000))
+            (total-repayment (+ (get loan-amount loan) interest-amount))
+        )
+            (try! (stx-transfer? total-repayment tx-sender (as-contract tx-sender)))
+            (try! (as-contract (stx-transfer? (get collateral-amount loan) tx-sender tx-sender)))
+            
+            (var-set total-pool-balance (+ (var-get total-pool-balance) total-repayment))
+            (map-set collateral-loans loan-id (merge loan { repaid: true }))
+            (ok true)
+        )
+    )
+)
+
+(define-public (liquidate-collateral-loan (loan-id uint))
+    (let ((loan (unwrap! (map-get? collateral-loans loan-id) ERR_COLLATERAL_LOAN_NOT_FOUND)))
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+        (asserts! (not (get liquidated loan)) ERR_LOAN_ALREADY_REPAID)
+        (asserts! (> stacks-block-height (get due-block loan)) ERR_LOAN_OVERDUE)
+        
+        (let (
+            (penalty-amount (/ (* (get collateral-amount loan) LIQUIDATION_PENALTY) u100))
+            (remaining-collateral (- (get collateral-amount loan) penalty-amount))
+        )
+            (var-set total-pool-balance (+ (var-get total-pool-balance) remaining-collateral))
+            (map-set collateral-loans loan-id (merge loan { liquidated: true }))
+            (ok penalty-amount)
+        )
+    )
+)
+
+(define-read-only (get-collateral-loan-details (loan-id uint))
+    (map-get? collateral-loans loan-id)
+)
+
+(define-read-only (calculate-collateral-ltv (loan-id uint))
+    (match (map-get? collateral-loans loan-id)
+        loan (some (/ (* (get loan-amount loan) u100) (get collateral-amount loan)))
+        none
+    )
+)
+
+(define-read-only (is-collateral-loan-liquidatable (loan-id uint))
+    (match (map-get? collateral-loans loan-id)
+        loan (some (and 
+            (> stacks-block-height (get due-block loan))
+            (not (get repaid loan))
+            (not (get liquidated loan))
+        ))
+        none
+    )
 )
