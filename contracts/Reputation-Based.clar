@@ -667,3 +667,110 @@
         none
     )
 )
+
+
+(define-map loan-performance uint {
+    milestone-25-paid: bool,
+    milestone-50-paid: bool,
+    milestone-75-paid: bool,
+    early-payment-count: uint,
+    late-payment-count: uint,
+    partial-payment-total: uint,
+    performance-score: uint
+})
+
+(define-map borrower-performance-stats principal {
+    total-early-payments: uint,
+    total-on-time-payments: uint,
+    total-late-payments: uint,
+    average-performance-score: uint,
+    streak-count: uint
+})
+
+(define-public (record-partial-payment (loan-id uint) (amount uint))
+    (let (
+        (loan (unwrap! (map-get? loans loan-id) ERR_LOAN_NOT_FOUND))
+        (perf (default-to 
+            { milestone-25-paid: false, milestone-50-paid: false, milestone-75-paid: false, 
+              early-payment-count: u0, late-payment-count: u0, partial-payment-total: u0, performance-score: u100 }
+            (map-get? loan-performance loan-id)))
+        (current-block stacks-block-height)
+        (created-block (get created-block loan))
+        (due-block (get due-block loan))
+        (duration (- due-block created-block))
+        (elapsed (- current-block created-block))
+    )
+        (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (var-set total-pool-balance (+ (var-get total-pool-balance) amount))
+        
+        (let (
+            (is-early (< elapsed (/ (* duration u75) u100)))
+            (milestone-25 (>= elapsed (/ (* duration u25) u100)))
+            (milestone-50 (>= elapsed (/ (* duration u50) u100)))
+            (milestone-75 (>= elapsed (/ (* duration u75) u100)))
+        )
+            (map-set loan-performance loan-id {
+                milestone-25-paid: (or (get milestone-25-paid perf) milestone-25),
+                milestone-50-paid: (or (get milestone-50-paid perf) milestone-50),
+                milestone-75-paid: (or (get milestone-75-paid perf) milestone-75),
+                early-payment-count: (if is-early (+ (get early-payment-count perf) u1) (get early-payment-count perf)),
+                late-payment-count: (get late-payment-count perf),
+                partial-payment-total: (+ (get partial-payment-total perf) amount),
+                performance-score: (calculate-performance-score-update is-early)
+            })
+            
+            (if is-early (update-borrower-performance tx-sender u1 u0 u0) true)
+            (if is-early (boost-reputation-score tx-sender u2) true)
+            (ok true)
+        )
+    )
+)
+
+(define-private (calculate-performance-score-update (is-early bool))
+    (if is-early u105 u95)
+)
+
+(define-private (update-borrower-performance (user principal) (early uint) (on-time uint) (late uint))
+    (let ((stats (default-to 
+        { total-early-payments: u0, total-on-time-payments: u0, total-late-payments: u0, 
+          average-performance-score: u100, streak-count: u0 }
+        (map-get? borrower-performance-stats user))))
+        (map-set borrower-performance-stats user {
+            total-early-payments: (+ (get total-early-payments stats) early),
+            total-on-time-payments: (+ (get total-on-time-payments stats) on-time),
+            total-late-payments: (+ (get total-late-payments stats) late),
+            average-performance-score: (get average-performance-score stats),
+            streak-count: (if (> early u0) (+ (get streak-count stats) u1) u0)
+        })
+    )
+)
+
+(define-read-only (get-loan-performance (loan-id uint))
+    (map-get? loan-performance loan-id)
+)
+
+(define-read-only (get-borrower-performance-stats (borrower principal))
+    (default-to 
+        { total-early-payments: u0, total-on-time-payments: u0, total-late-payments: u0, 
+          average-performance-score: u100, streak-count: u0 }
+        (map-get? borrower-performance-stats borrower)
+    )
+)
+
+(define-read-only (calculate-borrower-reliability (borrower principal))
+    (let ((stats (get-borrower-performance-stats borrower)))
+        (let (
+            (total-payments (+ (+ (get total-early-payments stats) (get total-on-time-payments stats)) (get total-late-payments stats)))
+            (positive-payments (+ (get total-early-payments stats) (get total-on-time-payments stats)))
+        )
+            (if (> total-payments u0)
+                (some (/ (* positive-payments u100) total-payments))
+                (some u100)
+            )
+        )
+    )
+)
